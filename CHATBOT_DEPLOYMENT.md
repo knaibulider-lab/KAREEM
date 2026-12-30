@@ -1,10 +1,23 @@
 # Gemini AI Chatbot — Setup & Deployment Guide
 
-This website uses a **server-side** Google Gemini chatbot built with the official `@google/genai` SDK and TanStack Start server functions:
+This website uses a **server-side** Google Gemini chatbot built with the official `@google/genai` SDK and a portable HTTP API route:
 
-`Browser ChatWidget` → `sendChatMessage` (server function + CSRF protection) → `src/lib/chatbot.server.ts` (rate limit, validation, timeout, origin check) → **Google Gemini API** → response.
+`Browser ChatWidget` → `POST /api/chat` (`src/routes/api/chat.ts`) → `src/lib/chatbot.server.ts` (rate limit, validation, timeout, origin check) → **Google Gemini API** → JSON response.
+
+You can check whether the server sees `GEMINI_API_KEY` at any time by opening `GET /api/chat` (returns `{ "ok": true, "configured": true|false, "model": "..." }` — never exposes the key).
 
 The API key is **never** bundled into frontend JavaScript and must **never** use a `VITE_`, `NEXT_PUBLIC_`, or `REACT_APP_` prefix.
+
+---
+
+## 0. Vercel Troubleshooting Checklist (Why It Might Fail After Deploy)
+
+If the chatbot works locally in dev but fails on Vercel:
+1. **Add `GEMINI_API_KEY` in Vercel:** `.env.local` is gitignored and never pushed to GitHub. Go to **Vercel Dashboard → Your Project → Settings → Environment Variables**, add `GEMINI_API_KEY` (and optional `GEMINI_MODEL=gemini-3.5-flash-lite`) for **Production** (and Preview), then click **Redeploy**.
+2. **Verify health endpoint:** Open `https://<your-vercel-domain>/api/chat` in your browser.
+   - `"configured": false` → `GEMINI_API_KEY` is missing or spelled wrong in Vercel (redeploy after adding!).
+   - `"configured": true` → the key is loaded on the server; check Vercel **Logs** for any Gemini quota (`429`) or invalid key (`401`/`403`) status.
+3. **No Supabase env vars required:** `src/start.ts` now guards Supabase middleware so deploying without `VITE_SUPABASE_*` no longer blocks browser RPC calls.
 
 ---
 

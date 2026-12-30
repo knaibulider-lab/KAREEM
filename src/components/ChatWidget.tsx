@@ -10,8 +10,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { sendChatMessage } from "@/lib/chatbot.functions";
-import type { ChatMessage } from "@/lib/chatbot-types";
+import type { ChatMessage, ChatResponse } from "@/lib/chatbot-types";
 import { useSiteSettings } from "@/lib/site-context";
 import { buildWhatsappLink } from "@/lib/site-types";
 import { Button } from "./ui/button";
@@ -170,9 +169,25 @@ export function ChatWidget() {
 
     setLoading(true);
     try {
-      const response = await sendChatMessage({ data: { messages: nextMessages } });
-      if (!response.ok) {
-        setErrorText(response.error);
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: nextMessages }),
+      });
+
+      let response: ChatResponse | null = null;
+      try {
+        response = (await res.json()) as ChatResponse;
+      } catch {
+        response = null;
+      }
+
+      if (!response || !response.ok) {
+        setErrorText(
+          response && !response.ok
+            ? response.error
+            : "Could not connect to the assistant right now. Please try again or reach us on WhatsApp.",
+        );
         setLastFailedPrompt(text);
         return;
       }

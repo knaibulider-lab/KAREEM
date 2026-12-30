@@ -9,7 +9,7 @@ import type { ChatRequest, ChatResponse } from "./chatbot-types";
 import { getSiteSettings } from "./site-store.server";
 
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
-const REQUEST_TIMEOUT_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 20_000;
 const RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_REQUESTS_PER_WINDOW = 20;
 const BURST_WINDOW_MS = 15_000; // 15 seconds
@@ -53,15 +53,30 @@ function parseDotEnvFile(filePath: string): Record<string, string> {
 }
 
 function getServerEnv(name: string): string | undefined {
-  const fromProcess = process.env[name];
+  const fromProcess = typeof process !== "undefined" ? process.env[name] : undefined;
   if (fromProcess && fromProcess.length > 0) return fromProcess;
 
-  const cwd = process.cwd();
-  for (const filename of [".env.local", ".env"]) {
-    const values = parseDotEnvFile(path.resolve(cwd, filename));
-    if (values[name]) return values[name];
+  try {
+    const cwd = process.cwd();
+    for (const filename of [".env.local", ".env"]) {
+      const values = parseDotEnvFile(path.resolve(cwd, filename));
+      if (values[name]) return values[name];
+    }
+  } catch {
+    // Ignore on runtimes without filesystem access.
   }
   return undefined;
+}
+
+function readHeader(name: string, request?: Request): string | undefined {
+  if (request) {
+    return request.headers.get(name) ?? undefined;
+  }
+  try {
+    return getRequestHeader(name);
+  } catch {
+    return undefined;
+  }
 }
 
 // Lightweight sliding-window rate limiter (use Redis/Upstash/Cloudflare KV for multi-region scale).
@@ -83,11 +98,17 @@ function checkRateLimit(clientKey: string): { allowed: true } | { allowed: false
 
   if (burst.length >= MAX_BURST_REQUESTS) {
     const oldestBurst = burst[0] ?? now;
-    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((BURST_WINDOW_MS - (now - oldestBurst)) / 1000)) };
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((BURST_WINDOW_MS - (now - oldestBurst)) / 1000)),
+    };
   }
   if (recent.length >= MAX_REQUESTS_PER_WINDOW) {
     const oldest = recent[0] ?? now;
-    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((RATE_WINDOW_MS - (now - oldest)) / 1000)) };
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((RATE_WINDOW_MS - (now - oldest)) / 1000)),
+    };
   }
 
   recent.push(now);
@@ -95,30 +116,50 @@ function checkRateLimit(clientKey: string): { allowed: true } | { allowed: false
   return { allowed: true };
 }
 
-function getClientKey(): string {
+function getClientKey(request?: Request): string {
+  const forwarded = readHeader("x-forwarded-for", request);
+  if (forwarded) return forwarded.split(",")[0]?.trim() || "unknown";
+
+  const realIp = readHeader("x-real-ip", request) ?? readHeader("cf-connecting-ip", request);
+  if (realIp) return realIp.trim();
+
   try {
     const ip = getRequestIP({ xForwardedFor: true });
     if (ip) return ip;
   } catch {
     // Ignore when request context lacks socket info.
   }
-  try {
-    const forwarded = getRequestHeader("x-forwarded-for");
-    if (forwarded) return forwarded.split(",")[0]?.trim() || "unknown";
-  } catch {
-    // Ignore.
-  }
   return "default-client";
 }
 
-function isOriginAllowed(): boolean {
+function isOriginAllowed(request?: Request): boolean {
   try {
-    const origin = getRequestHeader("origin");
+    const secFetchSite = readHeader("sec-fetch-site", request)?.toLowerCase();
+    if (secFetchSite === "same-origin") return true;
+
+    const origin = readHeader("origin", request);
     if (!origin) return true; // Non-browser or same-origin server requests.
 
     const originUrl = new URL(origin);
-    const host = getRequestHeader("host");
-    if (host && originUrl.host === host) return true;
+    const originHost = originUrl.host.toLowerCase();
+
+    // Check Host, X-Forwarded-Host (Vercel/Netlify/Render proxies), and request URL host.
+    const candidateHosts = new Set<string>();
+    const hostHeader = readHeader("host", request);
+    if (hostHeader) candidateHosts.add(hostHeader.split(",")[0]!.trim().toLowerCase());
+
+    const forwardedHost = readHeader("x-forwarded-host", request);
+    if (forwardedHost) candidateHosts.add(forwardedHost.split(",")[0]!.trim().toLowerCase());
+
+    if (request?.url) {
+      try {
+        candidateHosts.add(new URL(request.url).host.toLowerCase());
+      } catch {
+        // Ignore malformed request URL.
+      }
+    }
+
+    if (candidateHosts.has(originHost)) return true;
 
     const allowedEnv = getServerEnv("ALLOWED_ORIGINS");
     if (!allowedEnv) return false;
@@ -127,10 +168,27 @@ function isOriginAllowed(): boolean {
       .split(",")
       .map((entry) => entry.trim().toLowerCase())
       .filter(Boolean);
-    return allowedList.includes(origin.toLowerCase()) || allowedList.includes(originUrl.origin.toLowerCase());
+    return (
+      allowedList.includes(origin.toLowerCase()) ||
+      allowedList.includes(originUrl.origin.toLowerCase())
+    );
   } catch {
     return false;
   }
+}
+
+export function getAllowedCorsOrigin(request?: Request): string | undefined {
+  const origin = readHeader("origin", request);
+  if (!origin) return undefined;
+  if (!isOriginAllowed(request)) return undefined;
+  return origin;
+}
+
+export function getChatbotHealth() {
+  const rawKey = getServerEnv("GEMINI_API_KEY")?.trim();
+  const configured = Boolean(rawKey && rawKey !== "your_gemini_api_key_here");
+  const model = getServerEnv("GEMINI_MODEL")?.trim() || DEFAULT_MODEL;
+  return { ok: true as const, configured, model };
 }
 
 function contactHint(): string {
@@ -178,6 +236,14 @@ function mapProviderError(err: unknown): ChatResponse {
     };
   }
 
+  if (status === 401 || status === 403 || /API_KEY_INVALID|unauthenticated/i.test(rawMessage)) {
+    return {
+      ok: false,
+      code: "not_configured",
+      error: `The AI assistant API key is invalid or unauthorized. Please update GEMINI_API_KEY on the server. ${contactHint()}`,
+    };
+  }
+
   return {
     ok: false,
     code: "unavailable",
@@ -196,8 +262,11 @@ function getGeminiClient(apiKey: string): GoogleGenAI {
   return cachedClient;
 }
 
-export async function handleChatRequest(input: ChatRequest): Promise<ChatResponse> {
-  if (!isOriginAllowed()) {
+export async function handleChatRequest(
+  input: ChatRequest,
+  request?: Request,
+): Promise<ChatResponse> {
+  if (!isOriginAllowed(request)) {
     return {
       ok: false,
       code: "forbidden_origin",
@@ -205,7 +274,7 @@ export async function handleChatRequest(input: ChatRequest): Promise<ChatRespons
     };
   }
 
-  const rate = checkRateLimit(getClientKey());
+  const rate = checkRateLimit(getClientKey(request));
   if (!rate.allowed) {
     return {
       ok: false,
@@ -221,7 +290,7 @@ export async function handleChatRequest(input: ChatRequest): Promise<ChatRespons
     return {
       ok: false,
       code: "not_configured",
-      error: `The AI assistant is not configured yet. ${contactHint()}`,
+      error: `The AI assistant is not configured yet. Please add GEMINI_API_KEY in your hosting environment variables and redeploy. ${contactHint()}`,
     };
   }
 
