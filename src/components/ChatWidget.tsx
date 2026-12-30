@@ -183,11 +183,11 @@ export function ChatWidget() {
       }
 
       if (!response || !response.ok) {
-        setErrorText(
-          response && !response.ok
-            ? response.error
-            : "Could not connect to the assistant right now. Please try again or reach us on WhatsApp.",
-        );
+        const fallbackMsg =
+          res.status === 404
+            ? "The AI chat service endpoint (/api/chat) could not be reached. Please try again shortly or reach us on WhatsApp."
+            : "Could not connect to the assistant right now. Please try again or reach us on WhatsApp.";
+        setErrorText(response && !response.ok ? response.error : fallbackMsg);
         setLastFailedPrompt(text);
         return;
       }

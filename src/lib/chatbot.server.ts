@@ -1,4 +1,4 @@
-// Server-only Google Gemini API integration with rate limiting, origin checks, timeout, and safe fallbacks.
+// Server-only Google Gemini API integration with rate limiting, origin checks, retries, timeout, and safe fallbacks.
 // Never import this module from client components or at the top level of shared route files.
 import fs from "node:fs";
 import path from "node:path";
@@ -10,6 +10,7 @@ import { getSiteSettings } from "./site-store.server";
 
 const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const REQUEST_TIMEOUT_MS = 20_000;
+const RETRY_DELAY_MS = 700;
 const RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_REQUESTS_PER_WINDOW = 20;
 const BURST_WINDOW_MS = 15_000; // 15 seconds
@@ -21,6 +22,17 @@ interface EnvCache {
 }
 
 const envCaches = new Map<string, EnvCache>();
+
+function stripQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
 
 function parseDotEnvFile(filePath: string): Record<string, string> {
   try {
@@ -36,14 +48,7 @@ function parseDotEnvFile(filePath: string): Record<string, string> {
       const eq = trimmed.indexOf("=");
       if (eq === -1) continue;
       const key = trimmed.slice(0, eq).trim();
-      let val = trimmed.slice(eq + 1).trim();
-      if (
-        (val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))
-      ) {
-        val = val.slice(1, -1);
-      }
-      values[key] = val;
+      values[key] = stripQuotes(trimmed.slice(eq + 1));
     }
     envCaches.set(filePath, { mtimeMs: stat.mtimeMs, values });
     return values;
@@ -54,7 +59,7 @@ function parseDotEnvFile(filePath: string): Record<string, string> {
 
 function getServerEnv(name: string): string | undefined {
   const fromProcess = typeof process !== "undefined" ? process.env[name] : undefined;
-  if (fromProcess && fromProcess.length > 0) return fromProcess;
+  if (fromProcess && fromProcess.trim().length > 0) return stripQuotes(fromProcess);
 
   try {
     const cwd = process.cwd();
@@ -188,7 +193,7 @@ export function getChatbotHealth() {
   const rawKey = getServerEnv("GEMINI_API_KEY")?.trim();
   const configured = Boolean(rawKey && rawKey !== "your_gemini_api_key_here");
   const model = getServerEnv("GEMINI_MODEL")?.trim() || DEFAULT_MODEL;
-  return { ok: true as const, configured, model };
+  return { ok: true as const, configured, model, runtime: "node" as const };
 }
 
 function contactHint(): string {
@@ -207,16 +212,28 @@ function toGeminiContents(messages: ChatRequest["messages"]) {
   }));
 }
 
+function getErrorStatus(err: unknown): number | undefined {
+  if (typeof err === "object" && err !== null && "status" in err) {
+    const num = Number((err as { status?: unknown }).status);
+    return Number.isFinite(num) ? num : undefined;
+  }
+  return undefined;
+}
+
+function isTransientError(err: unknown): boolean {
+  const status = getErrorStatus(err);
+  if (status === 500 || status === 502 || status === 503 || status === 504) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /fetch failed|ECONNRESET|ETIMEDOUT|UNAVAILABLE/i.test(msg);
+}
+
 function mapProviderError(err: unknown): ChatResponse {
-  const status =
-    typeof err === "object" && err !== null && "status" in err
-      ? Number((err as { status?: unknown }).status)
-      : undefined;
+  const status = getErrorStatus(err);
   const rawMessage = err instanceof Error ? err.message : String(err);
 
   // Log only sanitized metadata — never log API keys or full request payloads.
   console.error("[Chatbot] Gemini API error:", {
-    status: Number.isFinite(status) ? status : "unknown",
+    status: status ?? "unknown",
     type: err instanceof Error ? err.name : "Error",
   });
 
@@ -236,11 +253,15 @@ function mapProviderError(err: unknown): ChatResponse {
     };
   }
 
-  if (status === 401 || status === 403 || /API_KEY_INVALID|unauthenticated/i.test(rawMessage)) {
+  if (
+    status === 401 ||
+    status === 403 ||
+    /API_KEY_INVALID|API key not valid|unauthenticated|permission denied/i.test(rawMessage)
+  ) {
     return {
       ok: false,
       code: "not_configured",
-      error: `The AI assistant API key is invalid or unauthorized. Please update GEMINI_API_KEY on the server. ${contactHint()}`,
+      error: `The AI assistant API key is invalid or unauthorized. Please update GEMINI_API_KEY in Vercel Environment Variables and redeploy. ${contactHint()}`,
     };
   }
 
@@ -260,6 +281,45 @@ function getGeminiClient(apiKey: string): GoogleGenAI {
     cachedClientKey = apiKey;
   }
   return cachedClient;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function generateWithTimeout(
+  ai: GoogleGenAI,
+  model: string,
+  contents: ReturnType<typeof toGeminiContents>,
+  systemInstruction: string,
+): Promise<string | undefined> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    const responsePromise = ai.models.generateContent({
+      model,
+      contents,
+      config: {
+        systemInstruction,
+        temperature: 0.4,
+        maxOutputTokens: 512,
+        abortSignal: controller.signal,
+      },
+    });
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error("CHAT_TIMEOUT"));
+      }, REQUEST_TIMEOUT_MS);
+    });
+
+    const result = await Promise.race([responsePromise, timeoutPromise]);
+    return result.text?.trim();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function handleChatRequest(
@@ -303,32 +363,33 @@ export async function handleChatRequest(
     };
   }
 
-  const model = getServerEnv("GEMINI_MODEL")?.trim() || DEFAULT_MODEL;
+  const configuredModel = getServerEnv("GEMINI_MODEL")?.trim() || DEFAULT_MODEL;
   const ai = getGeminiClient(apiKey);
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const systemInstruction = buildSystemInstruction();
 
   try {
-    const responsePromise = ai.models.generateContent({
-      model,
-      contents,
-      config: {
-        systemInstruction: buildSystemInstruction(),
-        temperature: 0.4,
-        maxOutputTokens: 512,
-        abortSignal: controller.signal,
-      },
-    });
+    let reply: string | undefined;
 
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(new Error("CHAT_TIMEOUT"));
-      }, REQUEST_TIMEOUT_MS);
-    });
+    try {
+      reply = await generateWithTimeout(ai, configuredModel, contents, systemInstruction);
+    } catch (firstErr) {
+      const firstStatus = getErrorStatus(firstErr);
 
-    const result = await Promise.race([responsePromise, timeoutPromise]);
-    const reply = result.text?.trim();
+      // If a deprecated/custom GEMINI_MODEL returns 404, fall back to the default supported model.
+      if (firstStatus === 404 && configuredModel !== DEFAULT_MODEL) {
+        console.warn("[Chatbot] Configured GEMINI_MODEL unavailable; falling back to default:", {
+          configuredModel,
+          fallbackModel: DEFAULT_MODEL,
+        });
+        reply = await generateWithTimeout(ai, DEFAULT_MODEL, contents, systemInstruction);
+      } else if (isTransientError(firstErr)) {
+        // Retry once on transient provider 5xx / network hiccups.
+        await sleep(RETRY_DELAY_MS);
+        reply = await generateWithTimeout(ai, configuredModel, contents, systemInstruction);
+      } else {
+        throw firstErr;
+      }
+    }
 
     if (!reply) {
       return {
@@ -341,7 +402,5 @@ export async function handleChatRequest(
     return { ok: true, reply };
   } catch (err) {
     return mapProviderError(err);
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
