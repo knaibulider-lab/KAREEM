@@ -23,15 +23,17 @@ interface EnvCache {
 
 const envCaches = new Map<string, EnvCache>();
 
-function stripQuotes(value: string): string {
-  const trimmed = value.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+function sanitizeEnvValue(value: string): string {
+  // Remove BOM, zero-width spaces, line breaks, and accidental surrounding quotes/whitespace.
+  let cleaned = value.replace(/[\u200B-\u200D\uFEFF\r\n]/g, "").trim();
+  while (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
   ) {
-    return trimmed.slice(1, -1).trim();
+    cleaned = cleaned.slice(1, -1).trim();
   }
-  return trimmed;
+  return cleaned;
 }
 
 function parseDotEnvFile(filePath: string): Record<string, string> {
@@ -48,7 +50,7 @@ function parseDotEnvFile(filePath: string): Record<string, string> {
       const eq = trimmed.indexOf("=");
       if (eq === -1) continue;
       const key = trimmed.slice(0, eq).trim();
-      values[key] = stripQuotes(trimmed.slice(eq + 1));
+      values[key] = sanitizeEnvValue(trimmed.slice(eq + 1));
     }
     envCaches.set(filePath, { mtimeMs: stat.mtimeMs, values });
     return values;
@@ -57,9 +59,23 @@ function parseDotEnvFile(filePath: string): Record<string, string> {
   }
 }
 
+function getRuntimeEnvObject(): Record<string, string | undefined> | undefined {
+  if (typeof process !== "undefined" && process.env) return process.env;
+  const globalProc = (globalThis as { process?: { env?: Record<string, string | undefined> } })
+    .process;
+  return globalProc?.env;
+}
+
 function getServerEnv(name: string): string | undefined {
-  const fromProcess = typeof process !== "undefined" ? process.env[name] : undefined;
-  if (fromProcess && fromProcess.trim().length > 0) return stripQuotes(fromProcess);
+  const env = getRuntimeEnvObject();
+  const fromProcess = env?.[name];
+  if (typeof fromProcess === "string") {
+    const cleaned = sanitizeEnvValue(fromProcess);
+    if (cleaned.length > 0) return cleaned;
+  }
+
+  // Only fall back to local .env files outside Vercel serverless deployments.
+  if (env?.["VERCEL"]) return undefined;
 
   try {
     const cwd = process.cwd();
@@ -71,6 +87,95 @@ function getServerEnv(name: string): string | undefined {
     // Ignore on runtimes without filesystem access.
   }
   return undefined;
+}
+
+interface GeminiKeyInfo {
+  apiKey: string | undefined;
+  keyExists: boolean;
+  keyLength: number;
+  isPlaceholder: boolean;
+  validationPassed: boolean;
+  source: "process.env" | "dotenv" | "missing";
+  vercelEnv: string;
+  nodeVersion: string;
+  similarEnvKeys: string[];
+}
+
+function inspectGeminiApiKey(): GeminiKeyInfo {
+  const env = getRuntimeEnvObject();
+  const vercelEnv = env?.["VERCEL_ENV"] || (env?.["VERCEL"] ? "vercel" : "local");
+  const nodeVersion =
+    typeof process !== "undefined" && typeof process.version === "string"
+      ? process.version
+      : "unknown";
+
+  const directProcessVal =
+    typeof process !== "undefined" ? process.env["GEMINI_API_KEY"] : undefined;
+  const rawProcessVal =
+    typeof directProcessVal === "string" ? directProcessVal : env?.["GEMINI_API_KEY"];
+
+  let source: GeminiKeyInfo["source"] = "missing";
+  let cleaned = "";
+
+  if (typeof rawProcessVal === "string") {
+    cleaned = sanitizeEnvValue(rawProcessVal);
+    if (cleaned.length > 0) {
+      source = "process.env";
+    }
+  }
+
+  if (source === "missing" && !env?.["VERCEL"]) {
+    const fromFile = getServerEnv("GEMINI_API_KEY");
+    if (fromFile) {
+      cleaned = sanitizeEnvValue(fromFile);
+      if (cleaned.length > 0) {
+        source = "dotenv";
+      }
+    }
+  }
+
+  // Names only — NEVER read or log values of other env vars.
+  const similarEnvKeys = env
+    ? Object.keys(env).filter(
+        (key) =>
+          key !== "GEMINI_API_KEY" &&
+          key !== "GEMINI_MODEL" &&
+          /gemini|genai|google_api/i.test(key),
+      )
+    : [];
+
+  const keyExists = cleaned.length > 0;
+  const keyLength = cleaned.length;
+  const isPlaceholder =
+    keyExists && cleaned.toLowerCase() === "your_gemini_api_key_here";
+  const validationPassed = keyExists && !isPlaceholder;
+
+  return {
+    apiKey: validationPassed ? cleaned : undefined,
+    keyExists,
+    keyLength,
+    isPlaceholder,
+    validationPassed,
+    source,
+    vercelEnv,
+    nodeVersion,
+    similarEnvKeys,
+  };
+}
+
+function logKeyDiagnostic(level: "info" | "error", message: string, info: GeminiKeyInfo): void {
+  const payload = {
+    keyExists: info.keyExists,
+    keyLength: info.keyLength,
+    isPlaceholder: info.isPlaceholder,
+    validationPassed: info.validationPassed,
+    source: info.source,
+    vercelEnv: info.vercelEnv,
+    nodeVersion: info.nodeVersion,
+    similarEnvKeys: info.similarEnvKeys,
+  };
+  if (level === "error") console.error(message, payload);
+  else console.info(message, payload);
 }
 
 function readHeader(name: string, request?: Request): string | undefined {
@@ -190,10 +295,24 @@ export function getAllowedCorsOrigin(request?: Request): string | undefined {
 }
 
 export function getChatbotHealth() {
-  const rawKey = getServerEnv("GEMINI_API_KEY")?.trim();
-  const configured = Boolean(rawKey && rawKey !== "your_gemini_api_key_here");
+  const info = inspectGeminiApiKey();
   const model = getServerEnv("GEMINI_MODEL")?.trim() || DEFAULT_MODEL;
-  return { ok: true as const, configured, model, runtime: "node" as const };
+  logKeyDiagnostic(
+    info.validationPassed ? "info" : "error",
+    info.validationPassed
+      ? "[Chatbot] Health check: GEMINI_API_KEY detected."
+      : "[Chatbot] Health check: GEMINI_API_KEY is missing or unconfigured.",
+    info,
+  );
+  return {
+    ok: true as const,
+    configured: info.validationPassed,
+    keyExists: info.keyExists,
+    keyLength: info.keyLength,
+    validationPassed: info.validationPassed,
+    model,
+    runtime: "node" as const,
+  };
 }
 
 function contactHint(): string {
@@ -344,15 +463,16 @@ export async function handleChatRequest(
     };
   }
 
-  const apiKey = getServerEnv("GEMINI_API_KEY")?.trim();
-  if (!apiKey || apiKey === "your_gemini_api_key_here") {
-    console.error("[Chatbot] GEMINI_API_KEY is missing or unconfigured.");
+  const keyInfo = inspectGeminiApiKey();
+  if (!keyInfo.validationPassed || !keyInfo.apiKey) {
+    logKeyDiagnostic("error", "[Chatbot] GEMINI_API_KEY is missing or unconfigured.", keyInfo);
     return {
       ok: false,
       code: "not_configured",
       error: `The AI assistant is not configured yet. Please add GEMINI_API_KEY in your hosting environment variables and redeploy. ${contactHint()}`,
     };
   }
+  const apiKey = keyInfo.apiKey;
 
   const contents = toGeminiContents(input.messages);
   if (contents.length === 0) {
